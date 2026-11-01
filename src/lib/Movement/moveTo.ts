@@ -12,6 +12,7 @@ import { creepKey } from '../Keys/Creep';
 import { HeapCache } from 'lib/CachingStrategies/Heap';
 import { configureRoomCallback } from 'lib/CostMatrixes';
 import { pathHasAvoidTargets } from 'lib/WorldMap/pathHasAvoidTargets';
+import { portalSets } from 'lib/WorldMap/portals';
 import { slicedPath } from 'lib/WorldMap/selectors';
 import { config } from '../../config';
 import { generatePath } from '../Movement/generatePath';
@@ -107,16 +108,14 @@ export const moveTo = (
         clearCachedPath(creep, cache);
         // register move intent to stay here or in an adjacent viable position
         const cm = configureRoomCallback(actualOpts, normalizedTargets)(creep.pos.roomName);
-        move(
-          creep,
-          [
-            creep.pos,
-            ...adjacentWalkablePositions(creep.pos, true).filter(
-              p => normalizedTargets.some(t => t.pos.inRangeTo(p, t.range)) && (!cm || cm.get(p.x, p.y) !== 255) // exclude squares that are blocked by a cost matrix
-            )
-          ],
-          actualOpts.priority
+        const standsOnPortal =
+          portalSets.has(creep.pos.roomName) &&
+          creep.pos.lookFor(LOOK_STRUCTURES).some(s => s.structureType === STRUCTURE_PORTAL);
+        const restPositions = adjacentWalkablePositions(creep.pos, true).filter(
+          p => normalizedTargets.some(t => t.pos.inRangeTo(p, t.range)) && (!cm || cm.get(p.x, p.y) !== 255) // exclude squares that are blocked by a cost matrix
         );
+        if (!standsOnPortal) restPositions.unshift(creep.pos);
+        move(creep, restPositions, actualOpts.priority);
         return OK;
       } else {
         needToFlee = true; // need to move, still in range of flee targets
