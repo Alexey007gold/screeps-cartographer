@@ -1,7 +1,7 @@
 import { config } from 'config';
 import { CoordMap } from 'lib/Utils/CoordMap';
 import { Codec } from 'screeps-utf15';
-import { packCoordList, packRoomName, unpackCoordList, unpackRoomName } from 'utils/packPositions';
+import { packCoordList, packRoomName, roomNameToCoords, unpackCoordList, unpackRoomName } from 'utils/packPositions';
 import { isCenterRoom, isHighway } from './selectors';
 
 const timeCodec = new Codec({ array: false, depth: 30 });
@@ -13,33 +13,56 @@ export interface PortalSet {
   portalMap: CoordMap;
 }
 
-export const portalSets = new Map<string, Map<string, PortalSet>>();
+export type RoomCoords = { wx: number; wy: number };
 
-let portalSetsChanged = false;
+export interface PortalGraph {
+  rooms: (RoomCoords & { links: RoomCoords[] })[];
+}
+
+const portalSetsByRoom = new Map<string, Map<string, PortalSet>>();
+export const portalSets: ReadonlyMap<string, ReadonlyMap<string, PortalSet>> = portalSetsByRoom;
+
 let nextExpiry = Infinity;
+let portalSetsVersion = 0;
+let portalGraph: PortalGraph | undefined;
+let portalGraphVersion = -1;
 
-function linkPortalSet(portalSet: PortalSet) {
+export function getPortalGraph(): PortalGraph {
+  if (portalGraph && portalGraphVersion === portalSetsVersion) return portalGraph;
+  portalGraph = {
+    rooms: [...portalSets.entries()].map(([room, links]) => ({
+      ...roomNameToCoords(room),
+      links: [...links.keys()].map(linked => roomNameToCoords(linked))
+    }))
+  };
+  portalGraphVersion = portalSetsVersion;
+  return portalGraph;
+}
+
+export function linkPortalSet(portalSet: PortalSet) {
   linkOneWay(portalSet.room1, portalSet.room2, portalSet);
   linkOneWay(portalSet.room2, portalSet.room1, portalSet);
   if (portalSet.expires !== undefined) nextExpiry = Math.min(nextExpiry, portalSet.expires);
+  portalSetsVersion++;
 }
 
 function linkOneWay(from: string, to: string, portalSet: PortalSet) {
-  const map = portalSets.get(from) ?? new Map<string, PortalSet>();
+  const map = portalSetsByRoom.get(from) ?? new Map<string, PortalSet>();
   map.set(to, portalSet);
-  portalSets.set(from, map);
+  portalSetsByRoom.set(from, map);
 }
 
 function unlinkPortalSet(room1: string, room2: string) {
   unlinkOneWay(room1, room2);
   unlinkOneWay(room2, room1);
+  portalSetsVersion++;
 }
 
 function unlinkOneWay(from: string, to: string) {
-  const map = portalSets.get(from);
+  const map = portalSetsByRoom.get(from);
   if (!map) return;
   map.delete(to);
-  if (map.size === 0) portalSets.delete(from);
+  if (map.size === 0) portalSetsByRoom.delete(from);
 }
 
 // deserialize portal sets after a global reset
@@ -47,6 +70,7 @@ Memory[config.MEMORY_PORTAL_PATH] ??= [];
 for (const serializedPortalSet of Memory[config.MEMORY_PORTAL_PATH]) {
   linkPortalSet(deserializePortalSet(serializedPortalSet));
 }
+let cachedPortalSetsVersion = portalSetsVersion;
 
 /**
  * Portal sets are linked both ways, so
@@ -60,10 +84,7 @@ export function scanPortals(room: string) {
   const observedTargets = new Set<string>();
   for (const portalSet of collectIntrashardPortals(room)) {
     const known = portalSets.get(portalSet.room1)?.get(portalSet.room2);
-    if (!known || !isSamePortalSet(known, portalSet)) {
-      linkPortalSet(portalSet);
-      portalSetsChanged = true;
-    }
+    if (!known || !isSamePortalSet(known, portalSet)) linkPortalSet(portalSet);
     observedTargets.add(portalSet.room2);
   }
 
@@ -72,7 +93,6 @@ export function scanPortals(room: string) {
     if (!observedTargets.has(to)) {
       // this connection has disappeared
       unlinkPortalSet(room, to);
-      portalSetsChanged = true;
     }
   }
 }
@@ -81,8 +101,8 @@ export function cachePortals() {
   if (Game.time > nextExpiry) {
     removeExpiredPortalSets();
   }
-  if (!portalSetsChanged) return;
-  portalSetsChanged = false;
+  if (portalSetsVersion === cachedPortalSetsVersion) return;
+  cachedPortalSetsVersion = portalSetsVersion;
 
   // serialize portal sets
   const allPortalSets = new Set<PortalSet>();
@@ -112,7 +132,6 @@ function removeExpiredPortalSets() {
       if (portalSet.expires === undefined || portalSet.room1 !== room) continue;
       if (portalSet.expires < Game.time) {
         unlinkPortalSet(portalSet.room1, portalSet.room2);
-        portalSetsChanged = true;
       } else {
         nextExpiry = Math.min(nextExpiry, portalSet.expires);
       }

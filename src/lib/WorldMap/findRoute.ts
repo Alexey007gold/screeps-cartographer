@@ -1,8 +1,8 @@
-import { memoize, memoizeByTick } from 'lib/Utils/memoize';
+import { memoize } from 'lib/Utils/memoize';
 import { roomNameToCoords } from 'utils/packPositions';
 import { MoveOpts } from '../';
 import { config } from '../../config';
-import { PortalSet, describeExitsWithPortals, portalSets } from './portals';
+import { PortalGraph, PortalSet, RoomCoords, describeExitsWithPortals, getPortalGraph, portalSets } from './portals';
 import { isHighway, isSourceKeeperRoom } from './selectors';
 
 /**
@@ -218,38 +218,100 @@ class PriorityQueue<T> {
   }
 }
 
-const manhattanDistance = memoizeByTick(
-  (fromRoom, toRoom) => fromRoom + toRoom,
-  (fromRoom: string, toRoom: string) => {
-    const { wx: fromX, wy: fromY } = roomNameToCoords(fromRoom);
-    const { wx: toX, wy: toY } = roomNameToCoords(toRoom);
+interface PortalRouteField {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  width: number;
+  distances: Uint16Array;
+}
 
-    // Manhattan distance
-    return Math.abs(fromX - toX) + Math.abs(fromY - toY);
+function fieldIndex({ minX, minY, width }: PortalRouteField, wx: number, wy: number) {
+  return (wy - minY) * width + (wx - minX);
+}
+
+function buildPortalRouteField(graph: PortalGraph, toRooms: string[]): PortalRouteField {
+  const targets = toRooms.map(room => roomNameToCoords(room));
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const { wx, wy } of [...graph.rooms, ...targets]) {
+    minX = Math.min(minX, wx);
+    minY = Math.min(minY, wy);
+    maxX = Math.max(maxX, wx);
+    maxY = Math.max(maxY, wy);
   }
-);
+  const width = maxX - minX + 1;
+  const height = maxY - minY + 1;
+  const field = { minX, minY, maxX, maxY, width, distances: new Uint16Array(width * height).fill(0xffff) };
+  const { distances } = field;
 
-const manhattanDistanceToClosestPortal = memoizeByTick(
-  room => room,
-  (room: string) => {
-    let minDistance = Infinity;
-    for (const portal of portalSets.keys()) {
-      minDistance = Math.min(minDistance, manhattanDistance(room, portal));
-    }
-    return minDistance;
+  const portalAt = new Int32Array(width * height).fill(-1);
+  graph.rooms.forEach(({ wx, wy }, i) => (portalAt[fieldIndex(field, wx, wy)] = i));
+
+  const queue = new Int32Array(width * height);
+  let head = 0;
+  let tail = 0;
+  const visit = (index: number, distance: number) => {
+    if (distances[index] <= distance) return;
+    distances[index] = distance;
+    queue[tail++] = index;
+  };
+  for (const { wx, wy } of targets) visit(fieldIndex(field, wx, wy), 0);
+  while (head < tail) {
+    const index = queue[head++];
+    const x = index % width;
+    const y = (index - x) / width;
+    const next = distances[index] + 1;
+    if (x > 0) visit(index - 1, next);
+    if (x < width - 1) visit(index + 1, next);
+    if (y > 0) visit(index - width, next);
+    if (y < height - 1) visit(index + width, next);
+    const portal = portalAt[index];
+    if (portal >= 0) for (const link of graph.rooms[portal].links) visit(fieldIndex(field, link.wx, link.wy), next);
   }
-);
+  return field;
+}
 
-/**
- * Normal A* heuristic would just be the manhattan distance - here we
- * must include distance to the nearest portals as well. This is still
- * an admissible heuristic: https://stackoverflow.com/a/14428389
- */
-function findRouteHeuristic(fromRoom: string, toRoom: string) {
-  return Math.min(
-    manhattanDistance(fromRoom, toRoom),
-    manhattanDistanceToClosestPortal(fromRoom) + manhattanDistanceToClosestPortal(toRoom)
-  );
+const PORTAL_ROUTE_FIELD_CACHE_SIZE = 16;
+const portalRouteFields = new Map<string, { field: PortalRouteField; usedAt: number }>();
+let portalRouteFieldsGraph: PortalGraph | undefined;
+
+function getPortalRouteField(toRooms: string[]): PortalRouteField {
+  const graph = getPortalGraph();
+  if (portalRouteFieldsGraph !== graph) {
+    portalRouteFields.clear();
+    portalRouteFieldsGraph = graph;
+  }
+  const key = toRooms.join(',');
+  const field = portalRouteFields.get(key)?.field ?? buildPortalRouteField(graph, toRooms);
+  portalRouteFields.delete(key);
+  for (const [oldestKey, { usedAt }] of portalRouteFields) {
+    if (portalRouteFields.size < PORTAL_ROUTE_FIELD_CACHE_SIZE || usedAt === Game.time) break;
+    portalRouteFields.delete(oldestKey);
+  }
+  portalRouteFields.set(key, { field, usedAt: Game.time });
+  return field;
+}
+
+function portalRouteHeuristic(field: PortalRouteField, room: string) {
+  const { minX, minY, maxX, maxY, distances } = field;
+  const { wx, wy } = roomNameToCoords(room);
+  const x = Math.min(Math.max(wx, minX), maxX);
+  const y = Math.min(Math.max(wy, minY), maxY);
+  return Math.abs(wx - x) + Math.abs(wy - y) + distances[fieldIndex(field, x, y)];
+}
+
+function manhattanHeuristic(toRooms: string[]) {
+  const targets: RoomCoords[] = toRooms.map(room => roomNameToCoords(room));
+  return (room: string) => {
+    const { wx, wy } = roomNameToCoords(room);
+    let distance = Infinity;
+    for (const target of targets) distance = Math.min(distance, Math.abs(wx - target.wx) + Math.abs(wy - target.wy));
+    return distance;
+  };
 }
 
 /**
@@ -269,6 +331,8 @@ export function findRouteWithPortals(
   const neighbors = avoidPortals
     ? (room: string) => Object.values(Game.map.describeExits(room) ?? {})
     : describeExitsWithPortals;
+  const field = !avoidPortals && portalSets.size > 0 ? getPortalRouteField(toRooms) : undefined;
+  const heuristic = field ? (room: string) => portalRouteHeuristic(field, room) : manhattanHeuristic(toRooms);
 
   // A* search, using describeExits to map the grid
   const frontier = new PriorityQueue<string>();
@@ -285,8 +349,7 @@ export function findRouteWithPortals(
     for (const next of neighbors(current)) {
       const cost = costSoFar.get(current)! + routeCallback(next, current);
       if (cost !== Infinity && (!costSoFar.has(next) || cost < costSoFar.get(next)!)) {
-        const heuristic = avoidPortals ? manhattanDistance : findRouteHeuristic;
-        const priority = cost + Math.min(...toRooms.map(toRoom => heuristic(next, toRoom)));
+        const priority = cost + heuristic(next);
         if (priority > maxCost) {
           cutByMaxCost = true;
           continue;

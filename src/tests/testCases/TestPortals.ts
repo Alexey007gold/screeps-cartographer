@@ -1,7 +1,7 @@
 import { moveTo } from 'lib';
 import { CoordMap } from 'lib/Utils/CoordMap';
 import { findRouteWithPortals } from 'lib/WorldMap/findRoute';
-import { PortalSet, portalSets } from 'lib/WorldMap/portals';
+import { linkPortalSet, portalSets } from 'lib/WorldMap/portals';
 import { TestResult } from '../tests';
 import { CartographerTestCase } from './CartographerTestCase';
 
@@ -28,12 +28,7 @@ export class TestPortals extends CartographerTestCase {
     const portalSet = { room1: 'W0N5', room2: 'W10N5', portalMap: new CoordMap() };
     portalSet.portalMap.set({ x: 25, y: 25 }, { x: 25, y: 25 });
 
-    const room1 = portalSets.get('W0N5') ?? new Map<string, PortalSet>();
-    portalSets.set('W0N5', room1);
-    room1.set('W10N5', portalSet);
-    const room2 = portalSets.get('W10N5') ?? new Map<string, PortalSet>();
-    portalSets.set('W10N5', room2);
-    room2.set('W0N5', portalSet);
+    if (!portalSets.get('W0N5')?.has('W10N5')) linkPortalSet(portalSet);
 
     // Test findRoute
     if (!this.findRoute) {
