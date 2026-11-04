@@ -2,7 +2,15 @@ import { memoize } from 'lib/Utils/memoize';
 import { roomNameToCoords } from 'utils/packPositions';
 import { MoveOpts } from '../';
 import { config } from '../../config';
-import { PortalGraph, PortalSet, RoomCoords, describeExitsWithPortals, getPortalGraph, portalSets } from './portals';
+import {
+  PortalGraph,
+  PortalSet,
+  RoomCoords,
+  describeExitRooms,
+  describeExitsWithPortals,
+  getPortalGraph,
+  portalSets
+} from './portals';
 import { isHighway, isSourceKeeperRoom } from './selectors';
 
 /**
@@ -314,23 +322,76 @@ function manhattanHeuristic(toRooms: string[]) {
   };
 }
 
+const POCKET_RANGE = 5;
+
+function roomRange(a: RoomCoords, b: RoomCoords) {
+  return Math.max(Math.abs(a.wx - b.wx), Math.abs(a.wy - b.wy));
+}
+
+function highwayOffset(n: number) {
+  const offset = (n < 0 ? ~n : n) % 10;
+  return Math.min(offset, 10 - offset);
+}
+
+function highwayDistance({ wx, wy }: RoomCoords) {
+  return Math.min(highwayOffset(wx), highwayOffset(wy));
+}
+
+function isClosedPocket(
+  fromRoom: string,
+  toRoom: string,
+  routeCallback: (roomName: string, fromRoomName: string) => number,
+  avoidPortals?: boolean
+) {
+  const target = roomNameToCoords(toRoom);
+  const seen = new Set([toRoom]);
+  const frontier = new PriorityQueue<string>();
+  frontier.put(toRoom, highwayDistance(target));
+  let room = frontier.take();
+  while (room) {
+    if (!avoidPortals && portalSets.has(room)) return false;
+    for (const next of describeExitRooms(room)) {
+      if (seen.has(next)) continue;
+      if (routeCallback(room, next) === Infinity) continue;
+      if (next === fromRoom) return false;
+      const coords = roomNameToCoords(next);
+      const toHighway = highwayDistance(coords);
+      if (toHighway === 0 || roomRange(coords, target) > POCKET_RANGE) return false;
+      seen.add(next);
+      frontier.put(next, toHighway);
+    }
+    room = frontier.take();
+  }
+  return true;
+}
+
 /**
  * Returns a sequence of rooms. Exits between rooms may be normal room exits or a portal set.
  */
 export function findRouteWithPortals(
   fromRoom: string,
   toRooms: string[],
-  opts?: Partial<RouteOptions> & { maxCost?: number },
+  opts?: Partial<RouteOptions> & { maxCost?: number; maxRange?: number },
   avoidPortals?: boolean
 ): { room: string; exit?: ExitConstant; portalSet?: PortalSet }[][] | ERR_NO_PATH | ERR_NOT_IN_RANGE {
   if (toRooms.includes(fromRoom)) return [];
 
   const routeCallback = opts?.routeCallback ?? (() => 1);
   const maxCost = opts?.maxCost ?? Infinity;
+  const maxRange = opts?.maxRange ?? Infinity;
+  if (maxRange !== Infinity && toRooms.every(toRoom => isClosedPocket(fromRoom, toRoom, routeCallback, avoidPortals))) {
+    return ERR_NO_PATH;
+  }
   let cutByMaxCost = false;
-  const neighbors = avoidPortals
-    ? (room: string) => Object.values(Game.map.describeExits(room) ?? {})
-    : describeExitsWithPortals;
+  const bounded = maxRange !== Infinity;
+  const anchors = new Map<string, RoomCoords>();
+  if (bounded) anchors.set(fromRoom, roomNameToCoords(fromRoom));
+  const outOfRange = new Map<string, { cost: number; from: string; coords: RoomCoords }>();
+  const nearAnchor = (coords: RoomCoords) => {
+    for (const anchor of anchors.values()) if (roomRange(anchor, coords) <= maxRange) return true;
+    return false;
+  };
+  const neighbors = avoidPortals ? describeExitRooms : describeExitsWithPortals;
   const field = !avoidPortals && portalSets.size > 0 ? getPortalRouteField(toRooms) : undefined;
   const heuristic = field ? (room: string) => portalRouteHeuristic(field, room) : manhattanHeuristic(toRooms);
 
@@ -342,25 +403,54 @@ export function findRouteWithPortals(
   cameFrom.set(fromRoom, fromRoom);
   costSoFar.set(fromRoom, 0);
 
-  let current = frontier.take();
-  while (current) {
+  const visit = (room: string, cost: number, from: string, priority = cost + heuristic(room)) => {
+    costSoFar.set(room, cost);
+    frontier.put(room, priority);
+    cameFrom.set(room, from);
+  };
+  const addAnchor = (room: string) => {
+    if (anchors.has(room)) return;
+    const anchor = roomNameToCoords(room);
+    anchors.set(room, anchor);
+    for (const [deferred, { cost, from, coords }] of outOfRange) {
+      if (roomRange(anchor, coords) > maxRange) continue;
+      outOfRange.delete(deferred);
+      if ((costSoFar.get(deferred) ?? Infinity) <= cost) continue;
+      visit(deferred, cost, from);
+    }
+  };
+
+  const expandedAt = new Map<string, number>();
+  let current: string | undefined;
+  while ((current = frontier.take())) {
+    const currentCost = costSoFar.get(current)!;
+    if (expandedAt.get(current) === currentCost) continue;
     if (toRooms.includes(current)) break;
+    expandedAt.set(current, currentCost);
+    const portalExits = avoidPortals ? undefined : portalSets.get(current);
 
     for (const next of neighbors(current)) {
-      const cost = costSoFar.get(current)! + routeCallback(next, current);
+      if ((costSoFar.get(next) ?? Infinity) <= currentCost) continue;
+      const cost = currentCost + routeCallback(next, current);
       if (cost !== Infinity && (!costSoFar.has(next) || cost < costSoFar.get(next)!)) {
         const priority = cost + heuristic(next);
         if (priority > maxCost) {
           cutByMaxCost = true;
           continue;
         }
-        costSoFar.set(next, cost);
-        frontier.put(next, priority);
-        cameFrom.set(next, current);
+        const viaPortal = !!portalExits?.has(next);
+        if (bounded && !viaPortal && !costSoFar.has(next)) {
+          const coords = roomNameToCoords(next);
+          if (!nearAnchor(coords)) {
+            const deferred = outOfRange.get(next);
+            if (!deferred || cost < deferred.cost) outOfRange.set(next, { cost, from: current, coords });
+            continue;
+          }
+        }
+        visit(next, cost, current, priority);
+        if (bounded && viaPortal) addAnchor(next);
       }
     }
-
-    current = frontier.take();
   }
 
   if (current && toRooms.includes(current)) {
